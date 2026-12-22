@@ -18,6 +18,7 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -861,15 +862,35 @@ func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *even
 	if evt.Sender != nil {
 		eventMeta.Sender = wa.makeEventSender(ctx, *evt.Sender)
 	}
+	var res bridgev2.EventHandlingResult
 	if evt.Delete != nil {
 		eventMeta.Type = bridgev2.RemoteEventChatDelete
-		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{EventMeta: eventMeta}).Success
+		res = wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{EventMeta: eventMeta})
 	} else {
-		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
+		res = wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta:      eventMeta,
 			ChatInfoChange: wa.wrapGroupInfoChange(ctx, evt),
-		}).Success
+		})
 	}
+	return groupEventHandled(ctx, evt.JID, res)
+}
+
+// groupEventHandled reports whether a group notification can be acked.
+//
+// A group notification for a group the user already left (or that no longer exists) can never
+// succeed: creating the portal needs the group info, and WhatsApp answers 403/404. With
+// SynchronousAck, a failed event is never acked, so WhatsApp redelivers it on every reconnect,
+// offline sync never completes and new messages stop arriving. Treat those as handled.
+func groupEventHandled(ctx context.Context, jid types.JID, res bridgev2.EventHandlingResult) bool {
+	if res.Success {
+		return true
+	}
+	if errors.Is(res.Error, whatsmeow.ErrNotInGroup) || errors.Is(res.Error, whatsmeow.ErrGroupNotFound) {
+		zerolog.Ctx(ctx).Warn().Err(res.Error).Stringer("group_jid", jid).
+			Msg("Acking group notification for a group we're no longer in")
+		return true
+	}
+	return false
 }
 
 func (wa *WhatsAppClient) handleWAJoinedGroup(ctx context.Context, evt *events.JoinedGroup) bool {
