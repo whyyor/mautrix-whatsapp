@@ -1,0 +1,103 @@
+From 36994544271b26ddb7e637f9cce3a4e8ea391e01 Mon Sep 17 00:00:00 2001
+From: whyyor <64630224+whyyor@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:07:57 +0530
+Subject: [PATCH] connector: ack group notifications for groups we're no longer
+ in
+
+A w:gp2 notification for a group the user left (or that was deleted) fails
+portal creation with ErrNotInGroup/ErrGroupNotFound. With SynchronousAck the
+failed notification is never acked, so WhatsApp redelivers it on every
+reconnect, offline sync never completes and new messages stop arriving.
+Treat those errors as handled so the notification is acked.
+---
+ pkg/connector/groupack_test.go  | 34 +++++++++++++++++++++++++++++++++
+ pkg/connector/handlewhatsapp.go | 26 ++++++++++++++++++++++---
+ 2 files changed, 57 insertions(+), 3 deletions(-)
+ create mode 100644 pkg/connector/groupack_test.go
+
+diff --git a/pkg/connector/groupack_test.go b/pkg/connector/groupack_test.go
+new file mode 100644
+index 0000000..31e8237
+--- /dev/null
++++ b/pkg/connector/groupack_test.go
+@@ -0,0 +1,34 @@
++package connector
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/types"
++	"maunium.net/go/mautrix/bridgev2"
++)
++
++func TestGroupEventHandled(t *testing.T) {
++	jid := types.NewJID("123456789-123", types.GroupServer)
++	ctx := context.Background()
++	cases := []struct {
++		name string
++		res  bridgev2.EventHandlingResult
++		want bool
++	}{
++		{"success", bridgev2.EventHandlingResultSuccess, true},
++		{"not in group", bridgev2.EventHandlingResultFailed.WithError(whatsmeow.ErrNotInGroup), true},
++		{"not in group wrapped", bridgev2.EventHandlingResultFailed.WithError(fmt.Errorf("get group info: %w", whatsmeow.ErrNotInGroup)), true},
++		{"group not found", bridgev2.EventHandlingResultFailed.WithError(whatsmeow.ErrGroupNotFound), true},
++		{"other error", bridgev2.EventHandlingResultFailed.WithError(errors.New("database is locked")), false},
++		{"failed without error", bridgev2.EventHandlingResultFailed, false},
++	}
++	for _, c := range cases {
++		if got := groupEventHandled(ctx, jid, c.res); got != c.want {
++			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
++		}
++	}
++}
+diff --git a/pkg/connector/handlewhatsapp.go b/pkg/connector/handlewhatsapp.go
+index 4116543..47ca045 100644
+--- a/pkg/connector/handlewhatsapp.go
++++ b/pkg/connector/handlewhatsapp.go
+@@ -901,15 +901,35 @@ func (wa *WhatsAppClient) handleWAGroupInfoChange(ctx context.Context, evt *even
+ 	if evt.Sender != nil {
+ 		eventMeta.Sender = wa.makeEventSender(ctx, *evt.Sender)
+ 	}
++	var res bridgev2.EventHandlingResult
+ 	if evt.Delete != nil {
+ 		eventMeta.Type = bridgev2.RemoteEventChatDelete
+-		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{EventMeta: eventMeta}).Success
++		res = wa.UserLogin.QueueRemoteEvent(&simplevent.ChatDelete{EventMeta: eventMeta})
+ 	} else {
+-		return wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
++		res = wa.UserLogin.QueueRemoteEvent(&simplevent.ChatInfoChange{
+ 			EventMeta:      eventMeta,
+ 			ChatInfoChange: wa.wrapGroupInfoChange(ctx, evt),
+-		}).Success
++		})
++	}
++	return groupEventHandled(ctx, evt.JID, res)
++}
++
++// groupEventHandled reports whether a group notification can be acked.
++//
++// A group notification for a group the user already left (or that no longer exists) can never
++// succeed: creating the portal needs the group info, and WhatsApp answers 403/404. With
++// SynchronousAck, a failed event is never acked, so WhatsApp redelivers it on every reconnect,
++// offline sync never completes and new messages stop arriving. Treat those as handled.
++func groupEventHandled(ctx context.Context, jid types.JID, res bridgev2.EventHandlingResult) bool {
++	if res.Success {
++		return true
++	}
++	if errors.Is(res.Error, whatsmeow.ErrNotInGroup) || errors.Is(res.Error, whatsmeow.ErrGroupNotFound) {
++		zerolog.Ctx(ctx).Warn().Err(res.Error).Stringer("group_jid", jid).
++			Msg("Acking group notification for a group we're no longer in")
++		return true
+ 	}
++	return false
+ }
+ 
+ func (wa *WhatsAppClient) handleWAJoinedGroup(ctx context.Context, evt *events.JoinedGroup) bool {
+-- 
+2.56.0
+

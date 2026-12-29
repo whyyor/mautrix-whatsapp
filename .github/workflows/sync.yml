@@ -1,0 +1,101 @@
+name: sync
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+  push:
+    branches: [sync]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync
+
+env:
+  UPSTREAM: https://github.com/mautrix/whatsapp
+
+jobs:
+  # Runs upstream's code, so it never gets the write key.
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      new: ${{ steps.release.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: release
+        run: |
+          tag=$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          test -n "$tag"
+          if git ls-remote --exit-code --heads "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/heads/tuimessenger/$tag" >/dev/null; then new=false; else new=true; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "latest release $tag, new: $new"
+      - name: apply the patches
+        if: steps.release.outputs.new == 'true'
+        run: ./apply.sh "${{ steps.release.outputs.tag }}"
+      - uses: actions/setup-go@v7
+        if: steps.release.outputs.new == 'true'
+        with:
+          go-version-file: src/go.mod
+          cache: false
+      - name: test
+        if: steps.release.outputs.new == 'true'
+        working-directory: src
+        env:
+          GOEXPERIMENT: jsonv2
+        run: go vet -tags goolm ./pkg/connector/ && go test -tags goolm ./pkg/...
+
+  # main is copied even when the patches stop applying.
+  main:
+    runs-on: ubuntu-latest
+    steps:
+      - name: copy upstream's main
+        env:
+          SYNC_KEY: ${{ secrets.SYNC_KEY }}
+        run: |
+          install -m 600 /dev/null "$RUNNER_TEMP/key" && printf '%s\n' "$SYNC_KEY" > "$RUNNER_TEMP/key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone -q --bare --single-branch --branch main --no-tags "$UPSTREAM" up.git
+          git -C up.git push "git@github.com:$GITHUB_REPOSITORY.git" main:main
+
+  branch:
+    needs: test
+    if: needs.test.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: push the tested release branch
+        env:
+          SYNC_KEY: ${{ secrets.SYNC_KEY }}
+          TAG: ${{ needs.test.outputs.tag }}
+        run: |
+          ./apply.sh "$TAG"
+          install -m 600 /dev/null "$RUNNER_TEMP/key" && printf '%s\n' "$SYNC_KEY" > "$RUNNER_TEMP/key"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git -C src push "git@github.com:$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "HEAD:refs/heads/tuimessenger/$TAG"
+
+  report:
+    needs: [test, main, branch]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: open an issue, once per release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: "Sync failed at ${{ needs.test.outputs.tag || 'an unknown release' }}"
+        run: |
+          open=$(gh issue list --state open --limit 100 --json title -q '.[].title')
+          if printf '%s\n' "$open" | grep -qxF "$TITLE"; then echo "already reported"; exit 0; fi
+          gh issue create --title "$TITLE" --body "The daily sync failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          If a patch no longer applies, upstream may have fixed the bug: check \`handleWAGroupInfoChange\` first. If it is fixed, drop the replace in tuimessenger's go.mod."
